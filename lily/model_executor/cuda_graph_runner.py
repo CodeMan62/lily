@@ -27,6 +27,8 @@ class _StaticDecodeBuffers:
     req_pool_indices: torch.Tensor
     seq_lens: torch.Tensor
     out_cache_loc: torch.Tensor
+    # Extra per-token model input gathered on the host before replay (Qwen4-Exp PLE).
+    ple_embeds: Optional[torch.Tensor] = None
 
 
 def capture_buckets(max_bs: int, configured: Optional[List[int]]) -> List[int]:
@@ -103,12 +105,14 @@ class CudaGraphRunner:
 
     def _make_buffers(self, bs: int) -> _StaticDecodeBuffers:
         fill = self._seq_len_fill()
+        extra = getattr(self.model_runner.model, "graph_extra_input_dim", 0)
         return _StaticDecodeBuffers(
             input_ids=torch.zeros(bs, dtype=torch.int64, device=self.device),
             positions=torch.zeros(bs, dtype=torch.int64, device=self.device),
             req_pool_indices=torch.zeros(bs, dtype=torch.int64, device=self.device),
             seq_lens=torch.full((bs,), fill, dtype=torch.int64, device=self.device),
             out_cache_loc=torch.zeros(bs, dtype=torch.int64, device=self.device),
+            ple_embeds=torch.zeros(bs, int(extra), dtype=torch.bfloat16, device=self.device) if extra else None,
         )
 
     def _make_forward_batch(self, buffers: _StaticDecodeBuffers, bs: int) -> ForwardBatch:
@@ -126,6 +130,7 @@ class CudaGraphRunner:
             req_to_token_pool=self.model_runner.req_to_token_pool,
             token_to_kv_pool=self.model_runner.token_to_kv_pool,
             capture_hidden_states=True,
+            ple_embeds=buffers.ple_embeds,
         )
 
     @torch.inference_mode()
@@ -171,6 +176,8 @@ class CudaGraphRunner:
         buffers.req_pool_indices[:bs].copy_(forward_batch.req_pool_indices)
         buffers.seq_lens[:bs].copy_(forward_batch.seq_lens)
         buffers.out_cache_loc[:bs].copy_(forward_batch.out_cache_loc)
+        if buffers.ple_embeds is not None:
+            buffers.ple_embeds[:bs].copy_(forward_batch.ple_embeds)
 
         if self.model_runner.attn_backend is not None:
             self.model_runner.attn_backend.init_forward_metadata_replay_cuda_graph(

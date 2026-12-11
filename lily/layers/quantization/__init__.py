@@ -31,7 +31,9 @@ _CHECKPOINT_METHODS = {
     },
     # NVIDIA ModelOpt exports (e.g. nvidia/GLM-5.3-Flash-NVFP4): same NVFP4 layout, tensors named
     # weight / weight_scale / weight_scale_2 (remapped by the model loaders), keyed by `quant_algo`.
-    "modelopt": {"NVFP4": NVFP4Config},
+    # MIXED_PRECISION is the ModelOpt wrapper: `ignore` covers everything not listed in
+    # `quantized_layers` (those few module groups are loaded by the model itself).
+    "modelopt": {"NVFP4": NVFP4Config, "MIXED_PRECISION": NVFP4Config},
 }
 
 

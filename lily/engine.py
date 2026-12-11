@@ -53,7 +53,8 @@ class Engine:
                                       **(config.server_args or {}))
         self.model_config = ModelConfig.from_pretrained(config.model_path, dtype=config.dtype,
                                                         context_length=config.context_length)
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_config.model_path)
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            self.model_config.model_path, trust_remote_code=self.server_args.trust_remote_code)
         self.runner = ModelRunner(self.model_config, self.server_args, device=config.device, tp_rank=config.rank)
         self.device = self.runner.device
 
@@ -143,3 +144,5 @@ class Engine:
 
     def kv_available(self) -> int:
         return self.runner.token_to_kv_pool_allocator.available_size()
+
+

@@ -73,6 +73,10 @@ class ForwardBatch:
     # the pre-step states (speculative verify rollback).
     gdn_meta: Any = None
     gdn_snapshot: bool = False
+    # Per-layer embedding (Qwen4-Exp): the n-gram table lives on the host, so the model
+    # runner gathers this step's embeddings *before* the forward (and outside any CUDA
+    # graph). [num_tokens, ple_embed_dim] bf16; None => the model computes them itself.
+    ple_embeds: Optional[torch.Tensor] = None
     # With gdn_snapshot: each linear-attention layer stores its merged projection here
     # (list indexed by linear layer index) so the accepted prefix can be replayed.
     gdn_proj_stash: Optional[List[Any]] = None

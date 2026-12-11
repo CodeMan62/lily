@@ -298,6 +298,13 @@ class ModelRunner:
 
     @torch.inference_mode()
     def forward(self, forward_batch: ForwardBatch) -> LogitsProcessorOutput:
+        # Host-side per-batch inputs (Qwen4-Exp's memory-mapped PLE table) must be
+        # gathered before a CUDA-graph replay, so they can't live inside the graph.
+        prep = getattr(self.model, "prepare_forward_inputs", None)
+        if prep is not None:
+            if forward_batch.token_to_kv_pool is None:
+                forward_batch.token_to_kv_pool = self.token_to_kv_pool
+            prep(forward_batch)
         if self.cuda_graph_runner is not None and self.cuda_graph_runner.can_run(forward_batch):
             return self.cuda_graph_runner.replay(forward_batch)
         self._attach(forward_batch)

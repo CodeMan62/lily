@@ -113,9 +113,10 @@ class DetokenizerFrontend:
 
 
 def run_detokenizer_process(tokenizer: Any, recv_endpoint: str, send_endpoint: str,
-                            stop_event: Optional[threading.Event] = None) -> None:
+                            stop_event: Optional[threading.Event] = None,
+                            trust_remote_code: bool = False) -> None:
     if isinstance(tokenizer, str):
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer)
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer, trust_remote_code=trust_remote_code)
 
     context = zmq.Context()
     recv = context.socket(zmq.PULL)
@@ -141,3 +142,5 @@ def run_detokenizer_process(tokenizer: Any, recv_endpoint: str, send_endpoint: s
         recv.close(linger=0)
         send.close(linger=0)
         context.term()
+
+

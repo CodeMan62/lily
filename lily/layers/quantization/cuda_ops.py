@@ -110,7 +110,8 @@ def gdn_fused_forward(proj: torch.Tensor, conv_w: torch.Tensor, A_log: torch.Ten
                       norm_w: torch.Tensor, eps: float, tok_starts: torch.Tensor, tok_lens: torch.Tensor,
                       slots: torch.Tensor, fresh: Optional[torch.Tensor], conv_in: torch.Tensor, conv_out: torch.Tensor,
                       rec_in: torch.Tensor, rec_out: torch.Tensor, conv_snap: Optional[torch.Tensor],
-                      rec_snap: Optional[torch.Tensor], num_k_heads: int) -> torch.Tensor:
+                      rec_snap: Optional[torch.Tensor], num_k_heads: int,
+                      gate_mode: int = 0) -> torch.Tensor:
     """One fused Gated DeltaNet layer step over a varlen batch; see csrc/gdn_fused.cu.
 
     proj: bf16 [T, >= conv_dim + nv*VD + 2*nv] merged in_proj output laid out as
@@ -118,9 +119,11 @@ def gdn_fused_forward(proj: torch.Tensor, conv_w: torch.Tensor, A_log: torch.Ten
     Returns bf16 [T, nv*VD] (normed, gated; feed to out_proj).
     States are updated in place (`*_out`), optionally from a different `*_in`
     buffer; `*_snap` receives the pre-update state when given.
+    `gate_mode` selects the output-gate activation: 0 silu (Qwen3.5), 1 sigmoid (Qwen4-Exp).
     """
     return _module().gdn_fused_forward(proj, conv_w, A_log, dt_bias, norm_w, float(eps), tok_starts, tok_lens, slots, fresh,
-                                       conv_in, conv_out, rec_in, rec_out, conv_snap, rec_snap, int(num_k_heads))
+                                       conv_in, conv_out, rec_in, rec_out, conv_snap, rec_snap, int(num_k_heads),
+                                       int(gate_mode))
 
 
 GDN_REPLAY_COLUMNS = ("proj", "conv_w", "A_log", "dt_bias", "conv_in", "conv_out", "rec_in", "rec_out")

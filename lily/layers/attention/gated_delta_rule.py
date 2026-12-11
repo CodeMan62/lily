@@ -178,10 +178,17 @@ def chunked_gated_delta_rule(
     return o.contiguous().to(initial_dtype)
 
 
-def gated_rmsnorm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor, eps: float) -> torch.Tensor:
-    """RMSNormGated: norm in fp32 before the weight, then silu(gate)."""
+def gated_rmsnorm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor, eps: float,
+                  activation: str = "silu") -> torch.Tensor:
+    """RMSNormGated: norm in fp32 before the weight, then `activation(gate)`.
+
+    Qwen3.5 uses silu; Qwen4-Exp sets output_gate_type=sigmoid."""
     dtype = x.dtype
     x32 = x.float()
     out = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps)
     out = weight * out.to(dtype)
-    return out * F.silu(gate.float()).to(dtype)
+    gate = gate.float()
+    if activation == "sigmoid":
+        # Qwen4-Exp reference: bf16 * sigmoid(fp32 gate), one rounding to bf16
+        return (out.float() * torch.sigmoid(gate)).to(dtype)
+    return out * F.silu(gate).to(dtype)

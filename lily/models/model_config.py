@@ -26,7 +26,8 @@ def resolve_model_path(model_path: str, revision: Optional[str] = None) -> str:
     return snapshot_download(
         model_path,
         revision=revision,
-        allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "tokenizer*"],
+        # `*.py` / `*.jinja` carry the custom config/tokenizer for trust_remote_code models.
+        allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.py", "*.jinja", "tokenizer*"],
     )
 
 
@@ -61,6 +62,14 @@ class ModelConfig:
     linear_value_head_dim: int = 0
     linear_conv_kernel_size: int = 4
     mamba_ssm_dtype: Optional[str] = None
+    # Qwen4-Exp extras: multi-hyper-connection streams and the per-layer n-gram
+    # embedding (PLE). Zero/empty for other model families.
+    hc_count: int = 0
+    hc_lowrank: int = 0
+    ple_layer_ids: List[int] = field(default_factory=list)
+    ple_embed_dim: int = 0
+    ple_conv_kernel_size: int = 4
+    ngram_size: int = 0
     # Online quantization of lm_head when the checkpoint left it in bf16 (set by ModelRunner).
     lm_head_quantization: Optional[str] = None
     draft_quantization: Optional[str] = None   # same for the MTP head
@@ -142,7 +151,8 @@ class ModelConfig:
             num_attention_heads=n_heads,
             num_key_value_heads=n_kv,
             head_dim=head_dim,
-            intermediate_size=text["intermediate_size"],
+            intermediate_size=text.get("intermediate_size") or text.get("moe_intermediate_size")
+            or text.get("shared_expert_intermediate_size") or hidden,
             vocab_size=text["vocab_size"],
             tie_word_embeddings=bool(text.get("tie_word_embeddings", hf_config.get("tie_word_embeddings", False))),
             rms_norm_eps=text.get("rms_norm_eps", 1e-6),
@@ -162,6 +172,12 @@ class ModelConfig:
             linear_value_head_dim=text.get("linear_value_head_dim", kda_head_dim),
             linear_conv_kernel_size=text.get("linear_conv_kernel_dim", kda.get("short_conv_kernel_size", 4)),
             mamba_ssm_dtype=text.get("mamba_ssm_dtype"),
+            hc_count=int(text.get("hc_count") or 0),
+            hc_lowrank=int(text.get("hc_lowrank") or 0),
+            ple_layer_ids=list(text.get("ple_layer_ids") or []),
+            ple_embed_dim=int(text.get("ple_embed_dim") or 0),
+            ple_conv_kernel_size=int(text.get("ple_conv_kernel_size") or 4),
+            ngram_size=int(text.get("ngram_size") or 0),
             mtp_num_hidden_layers=int(text.get("mtp_num_hidden_layers") or hf_config.get("mtp_num_hidden_layers")
                                       or text.get("num_nextn_predict_layers") or 0),
             eos_token_ids=eos_ids,
@@ -227,3 +243,5 @@ def _resolve_dtype(requested: str, hf_dtype: Optional[str]) -> torch.dtype:
     dt = _STR_DTYPE.get(hf_dtype, torch.bfloat16)
     # Serve fp32 checkpoints in bf16 like SGLang does.
     return torch.bfloat16 if dt == torch.float32 else dt
+
+

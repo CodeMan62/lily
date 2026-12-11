@@ -13,7 +13,7 @@ torch::Tensor gdn_fused_forward(torch::Tensor proj, torch::Tensor conv_w, torch:
                                 torch::Tensor slots, c10::optional<torch::Tensor> fresh,
                                 torch::Tensor conv_in, torch::Tensor conv_out, torch::Tensor rec_in, torch::Tensor rec_out,
                                 c10::optional<torch::Tensor> conv_snap, c10::optional<torch::Tensor> rec_snap,
-                                int64_t num_k_heads);
+                                int64_t num_k_heads, int64_t gate_mode);
 void gdn_fused_replay(torch::Tensor table, int64_t proj_stride, torch::Tensor tok_starts, torch::Tensor tok_lens,
                       torch::Tensor slots,
                       int64_t num_k_heads, int64_t num_v_heads, int64_t head_dim, int64_t kernel_size,
@@ -121,7 +121,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("gdn_fused_forward", &gdn_fused_forward, "Fused conv1d + gated delta rule + gated RMSNorm over a varlen batch",
           py::arg("proj"), py::arg("conv_w"), py::arg("A_log"), py::arg("dt_bias"), py::arg("norm_w"), py::arg("eps"),
           py::arg("tok_starts"), py::arg("tok_lens"), py::arg("slots"), py::arg("fresh"), py::arg("conv_in"), py::arg("conv_out"),
-          py::arg("rec_in"), py::arg("rec_out"), py::arg("conv_snap"), py::arg("rec_snap"), py::arg("num_k_heads"));
+          py::arg("rec_in"), py::arg("rec_out"), py::arg("conv_snap"), py::arg("rec_snap"), py::arg("num_k_heads"),
+          py::arg("gate_mode") = 0);
     m.def("gdn_fused_replay", &gdn_fused_replay, "Replay every GDN layer's recurrence over an accepted prefix (one launch)",
           py::arg("table"), py::arg("proj_stride"), py::arg("tok_starts"), py::arg("tok_lens"), py::arg("slots"), py::arg("num_k_heads"),
           py::arg("num_v_heads"), py::arg("head_dim"), py::arg("kernel_size"), py::arg("state_dtype"));

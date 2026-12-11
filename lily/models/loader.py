@@ -85,11 +85,17 @@ def read_tp_shard(sf, name: str, num_kv_heads: int, pack_factors: Optional[dict]
 
 
 def safetensors_weights_iterator(model_dir: str, num_kv_heads: int, pack_factors: Optional[dict] = None,
-                                 plan=None) -> Iterator[Tuple[str, torch.Tensor]]:
-    """Stream (name, tensor) pairs shard by shard, each already cut to this TP rank's slice."""
+                                 plan=None, skip=None) -> Iterator[Tuple[str, torch.Tensor]]:
+    """Stream (name, tensor) pairs shard by shard, each already cut to this TP rank's slice.
+
+    `skip(name)` lets a model exclude tensors it reads itself (e.g. the multi-GB
+    PLE n-gram table, which is memory-mapped on the host instead of loaded).
+    """
     for path in _safetensors_files(model_dir):
         with safe_open(path, framework="pt", device="cpu") as sf:
             for name in sf.keys():
+                if skip is not None and skip(name):
+                    continue
                 t = read_tp_shard(sf, name, num_kv_heads, pack_factors, plan)
                 if t is not None:
                     yield name, t
@@ -108,7 +114,8 @@ def get_model(
         model = model_cls(model_config, quant_config=quant_config)
     loaded, unexpected = model.load_weights(safetensors_weights_iterator(
         model_config.model_path, model_config.num_key_value_heads,
-        pack_factors=getattr(quant_config, "tp_pack_factors", None), plan=getattr(model, "tp_plan", None)))
+        pack_factors=getattr(quant_config, "tp_pack_factors", None), plan=getattr(model, "tp_plan", None),
+        skip=getattr(model, "skip_weight_name", None)))
     missing = set(dict(model.named_parameters())) - loaded
     if unexpected:
         logger.warning("ignored %d unexpected checkpoint tensors, e.g. %s", len(unexpected), sorted(unexpected)[:5])

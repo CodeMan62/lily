@@ -165,9 +165,13 @@ class HybridTokenToKVPool(MHATokenToKVPool):
             raise KeyError(f"layer {layer_id} is not a full-attention layer ({self.layer_ids})")
 
 
+def _ple_eos_id(cfg) -> int:
+    eos = (getattr(cfg, "hf_text_config", None) or {}).get("eos_token_id") or 0
+    return int(eos[0] if isinstance(eos, (list, tuple)) else eos)
+
+
 class MambaStatePool:
     """Per-request linear-attention states for hybrid models.
-
     One slot per ReqToTokenPool slot (states[a] lives for the request holding
     req_pool_idx == a). Slot 0 is reserved as the all-zero state, so a fresh
     request with a zeroed slot starts from zero without extra init work.
@@ -178,7 +182,9 @@ class MambaStatePool:
 
     def __init__(self, size: int, num_layers: int, conv_dim: int, kernel_size: int,
                  num_v_heads: int, k_head_dim: int, v_head_dim: int,
-                 dtype: torch.dtype, device: torch.device | str):
+                 dtype: torch.dtype, device: torch.device | str,
+                 ple_dim: int = 0, ple_state_len: int = 0, ple_ngram_size: int = 0,
+                 ple_eos: int = 0, ple_dtype: torch.dtype = torch.bfloat16):
         self.size = size
         self.num_layers = num_layers
         self.kernel_size = kernel_size
@@ -191,6 +197,23 @@ class MambaStatePool:
         self.recurrent_states = [
             torch.zeros((size, num_v_heads, k_head_dim, v_head_dim), dtype=dtype, device=device)
             for _ in range(num_layers)
+        ]
+        # Qwen4-Exp per-layer embedding (PLE): a dilated depthwise conv state
+        # over the hc_count * hidden_size gated values and the last n-gram
+        # context tokens (eos-filled), one entry per PLE layer.
+        self.ple_dim = ple_dim
+        self.ple_state_len = ple_state_len
+        self.ple_ngram_size = ple_ngram_size
+        self.ple_eos = ple_eos
+        self.ple_dtype = ple_dtype
+        num_ple = 1 if ple_dim and ple_state_len else 0
+        self.ple_conv_states = [
+            torch.zeros((size, ple_dim, ple_state_len), dtype=ple_dtype, device=device)
+            for _ in range(num_ple)
+        ]
+        self.ple_history = [
+            torch.full((size, max(ple_ngram_size - 1, 0)), ple_eos, dtype=torch.int64, device=device)
+            for _ in range(num_ple)
         ]
         # Pre-step copies for speculative-verify rollback; allocated on demand.
         self.conv_snapshots: Optional[List[torch.Tensor]] = None
@@ -216,7 +239,8 @@ class MambaStatePool:
     def get_size_bytes(self) -> int:
         conv = sum(b.numel() * b.element_size() for b in self.conv_states)
         rec = sum(b.numel() * b.element_size() for b in self.recurrent_states)
-        return conv + rec
+        ple = sum(b.numel() * b.element_size() for b in self.ple_conv_states)
+        return conv + rec + ple
 
     def slots(self, loc: torch.Tensor) -> torch.Tensor:
         """Mamba-slot indices for request-row indices (1:1 mapping)."""
@@ -228,6 +252,13 @@ class MambaStatePool:
         for L in range(self.num_layers):
             self.conv_states[L][idx] = 0
             self.recurrent_states[L][idx] = 0
+        self.zero_ple_slots(idx)
+
+    def zero_ple_slots(self, loc: torch.Tensor) -> None:
+        idx = loc.to(self.device).long()
+        for i in range(len(self.ple_conv_states)):
+            self.ple_conv_states[i][idx] = 0
+            self.ple_history[i][idx] = self.ple_eos
 
     def reset(self) -> None:
         self.zero_slots(torch.arange(self.size, device=self.device))
@@ -248,6 +279,8 @@ class MambaStatePool:
     def for_model_config(cls, cfg, size: int, device: torch.device | str, dtype: Optional[torch.dtype] = None):
         """Build a pool sized for this model (linear-attention layers, per rank)."""
         v_heads, hd, vd, conv_dim, kernel_size, num_layers = cls._dims_for_model_config(cfg)
+        ple_dim = cfg.hc_count * cfg.hidden_size if cfg.ple_layer_ids else 0
+        ple_state_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size if ple_dim else 0
         return cls(
             size=size,
             num_layers=num_layers,
@@ -258,12 +291,17 @@ class MambaStatePool:
             v_head_dim=vd,
             dtype=dtype or cfg.mamba_state_dtype,
             device=device,
+            ple_dim=ple_dim,
+            ple_state_len=ple_state_len,
+            ple_ngram_size=cfg.ngram_size,
+            ple_eos=_ple_eos_id(cfg),
         )
 
     def per_slot_bytes(self) -> int:
         conv = self.conv_states[0].numel() * self.conv_states[0].element_size() if self.conv_states else 0
         rec = self.recurrent_states[0].numel() * self.recurrent_states[0].element_size() if self.recurrent_states else 0
-        return (conv + rec) * self.num_layers
+        return (conv + rec) * self.num_layers + sum(
+            b.numel() * b.element_size() for b in self.ple_conv_states)
 
     @classmethod
     def per_slot_bytes_for_model_config(cls, cfg, dtype: Optional[torch.dtype] = None) -> int:
@@ -272,7 +310,10 @@ class MambaStatePool:
         itemsize = (dtype or cfg.mamba_state_dtype).itemsize
         conv = conv_dim * kernel_size * itemsize
         rec = v_heads * hd * vd * itemsize
-        return (conv + rec) * num_layers
+        ple = 0
+        if cfg.ple_layer_ids:
+            ple = cfg.hc_count * cfg.hidden_size * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size * 2
+        return (conv + rec) * num_layers + ple
 
 
 class MLATokenToKVPool(KVCache):

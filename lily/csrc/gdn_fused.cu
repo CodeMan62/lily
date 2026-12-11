@@ -85,7 +85,7 @@ gdn_block(const int h, const int b,
           const StateT* __restrict__ rec_in, StateT* __restrict__ rec_out,
           StateT* __restrict__ conv_snap, StateT* __restrict__ rec_snap,
           __nv_bfloat16* __restrict__ out,
-          int nk, int nv) {
+          int nk, int nv, int gate_mode) {     // gate_mode: 0 = silu(z) (Qwen3.5), 1 = sigmoid(z) (Qwen4-Exp)
     static_assert(KD == VD, "thread j owns q[j], k[j], v[j] and state column j");
     const int j = threadIdx.x;
     const int t0 = tok_starts[b], t1 = t0 + tok_lens[b];
@@ -252,7 +252,12 @@ gdn_block(const int h, const int b,
             // reference: norm in fp32 -> bf16, * bf16 weight -> bf16, * bf16 silu(z) -> bf16
             float r = __bfloat162float(__float2bfloat16(o[c] * inv));
             r = __bfloat162float(__float2bfloat16(__bfloat162float(norm_w[col]) * r));
-            r = r * __bfloat162float(__float2bfloat16(silu_f(__bfloat162float(row[col]))));
+            if (gate_mode) {
+                // Qwen4-Exp reference: bf16 * sigmoid(fp32 z), rounded to bf16 once
+                r = __bfloat162float(__float2bfloat16(r * sigmoid_f(__bfloat162float(row[col]))));
+            } else {
+                r = r * __bfloat162float(__float2bfloat16(silu_f(__bfloat162float(row[col]))));
+            }
             orow[col] = __float2bfloat16(r);
         }
     }
@@ -268,10 +273,10 @@ gdn_fused_kernel(const __nv_bfloat16* __restrict__ proj, int proj_stride,
                  const StateT* __restrict__ conv_in, StateT* __restrict__ conv_out,
                  const StateT* __restrict__ rec_in, StateT* __restrict__ rec_out,
                  StateT* __restrict__ conv_snap, StateT* __restrict__ rec_snap,
-                 __nv_bfloat16* __restrict__ out, int nk, int nv) {
+                 __nv_bfloat16* __restrict__ out, int nk, int nv, int gate_mode) {
     gdn_block<KD, VD, KERNEL, StateT, true>(blockIdx.x, blockIdx.y, proj, proj_stride, conv_w, A_log, dt_bias, norm_w,
                                             eps, tok_starts, tok_lens, slots, fresh, conv_in, conv_out, rec_in, rec_out,
-                                            conv_snap, rec_snap, out, nk, nv);
+                                            conv_snap, rec_snap, out, nk, nv, gate_mode);
 }
 
 // Pointer-table columns for the multi-layer replay (one row per layer).
@@ -293,7 +298,7 @@ gdn_replay_kernel(const int64_t* __restrict__ table, int proj_stride,
         nullptr, 0.f, tok_starts, tok_lens, slots, nullptr,
         reinterpret_cast<const StateT*>(row[RP_CONV_IN]), reinterpret_cast<StateT*>(row[RP_CONV_OUT]),
         reinterpret_cast<const StateT*>(row[RP_REC_IN]), reinterpret_cast<StateT*>(row[RP_REC_OUT]),
-        nullptr, nullptr, nullptr, nk, nv);
+        nullptr, nullptr, nullptr, nk, nv, 0);   // replay is Qwen3.5-only (silu gate)
 }
 
 template <int KD, int VD, int KERNEL, typename StateT>
@@ -303,7 +308,7 @@ void launch_gdn(const torch::Tensor& proj, const torch::Tensor& conv_w, const to
                 const c10::optional<torch::Tensor>& fresh,
                 const torch::Tensor& conv_in, torch::Tensor& conv_out, const torch::Tensor& rec_in, torch::Tensor& rec_out,
                 const c10::optional<torch::Tensor>& conv_snap, const c10::optional<torch::Tensor>& rec_snap,
-                torch::Tensor& out, int nk, int nv, int B, cudaStream_t stream) {
+                torch::Tensor& out, int nk, int nv, int B, int gate_mode, cudaStream_t stream) {
     const dim3 grid(nv, B);
     gdn_fused_kernel<KD, VD, KERNEL, StateT><<<grid, VD, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(proj.data_ptr<at::BFloat16>()), (int)proj.stride(0),
@@ -316,7 +321,7 @@ void launch_gdn(const torch::Tensor& proj, const torch::Tensor& conv_w, const to
         reinterpret_cast<const StateT*>(rec_in.data_ptr()), reinterpret_cast<StateT*>(rec_out.data_ptr()),
         conv_snap.has_value() ? reinterpret_cast<StateT*>(conv_snap->data_ptr()) : nullptr,
         rec_snap.has_value() ? reinterpret_cast<StateT*>(rec_snap->data_ptr()) : nullptr,
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), nk, nv);
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), nk, nv, gate_mode);
 }
 
 }  // namespace
@@ -332,7 +337,7 @@ torch::Tensor gdn_fused_forward(torch::Tensor proj, torch::Tensor conv_w, torch:
                                 torch::Tensor slots, c10::optional<torch::Tensor> fresh,
                                 torch::Tensor conv_in, torch::Tensor conv_out, torch::Tensor rec_in, torch::Tensor rec_out,
                                 c10::optional<torch::Tensor> conv_snap, c10::optional<torch::Tensor> rec_snap,
-                                int64_t num_k_heads) {
+                                int64_t num_k_heads, int64_t gate_mode) {
     TORCH_CHECK(proj.is_cuda() && proj.dim() == 2 && proj.scalar_type() == torch::kBFloat16 && proj.stride(1) == 1,
                 "gdn_fused: proj must be a bf16 [T, N] tensor with unit column stride");
     TORCH_CHECK(rec_in.dim() == 4 && rec_out.sizes() == rec_in.sizes(), "gdn_fused: recurrent states must be [slots, nv, KD, VD]");
@@ -367,7 +372,7 @@ torch::Tensor gdn_fused_forward(torch::Tensor proj, torch::Tensor conv_w, torch:
 
 #define LILY_GDN_LAUNCH(KD_, T_)                                                                                \
     launch_gdn<KD_, KD_, 4, T_>(proj, conv_w, A_log, dt_bias, norm_w, eps, tok_starts, tok_lens, slots, fresh, conv_in, \
-                                conv_out, rec_in, rec_out, conv_snap, rec_snap, out, (int)nk, (int)nv, B, stream)
+                                conv_out, rec_in, rec_out, conv_snap, rec_snap, out, (int)nk, (int)nv, B, (int)gate_mode, stream)
     if (st == torch::kFloat32) {
         if (KD == 128) LILY_GDN_LAUNCH(128, float);
         else if (KD == 64) LILY_GDN_LAUNCH(64, float);

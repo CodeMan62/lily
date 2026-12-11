@@ -95,20 +95,21 @@ class Qwen3_5Attention(LlamaAttention):
 
 
 class RMSNormGated(nn.Module):
-    """Norm * weight (fp32 norm), then silu-gated; parameter name `norm.weight`."""
+    """Norm * weight (fp32 norm), then gated by `activation`; parameter name `norm.weight`."""
 
-    def __init__(self, dim: int, eps: float):
+    def __init__(self, dim: int, eps: float, activation: str = "silu"):
         super().__init__()
         self.weight = nn.Parameter(torch.empty(dim, dtype=torch.bfloat16), requires_grad=False)
         self.weight.weight_loader = self._load  # type: ignore[assignment]
         self.eps = eps
+        self.activation = activation
 
     @staticmethod
     def _load(param, loaded_weight, *args) -> None:
         default_weight_loader(param, loaded_weight)
 
     def forward(self, x, gate) -> torch.Tensor:
-        return gated_rmsnorm(x, self.weight.data, gate, self.eps)
+        return gated_rmsnorm(x, self.weight.data, gate, self.eps, self.activation)
 
 
 class GatedDeltaNet(nn.Module):
@@ -124,6 +125,9 @@ class GatedDeltaNet(nn.Module):
     # shard ids of the merged projection, in column order
     SHARD_Q, SHARD_K, SHARD_V, SHARD_Z, SHARD_B, SHARD_A = range(6)
     IN_PROJ_SHARDS = {"z": SHARD_Z, "b": SHARD_B, "a": SHARD_A}
+    # Qwen4-Exp sets output_gate_type=sigmoid; the fused CUDA kernel supports both
+    # (`gate_mode`): silu for Qwen3.5, sigmoid for Qwen4-Exp.
+    gate_activation = "silu"
 
     def __init__(self, config: ModelConfig, layer_id: int,
                  quant_config: Optional[QuantizationConfig] = None, prefix: str = ""):
@@ -163,7 +167,7 @@ class GatedDeltaNet(nn.Module):
         self.A_log.weight_loader = lambda p, w, *a: default_weight_loader(p, w)
         self.dt_bias = nn.Parameter(torch.zeros(self.num_v_heads, dtype=torch.bfloat16), requires_grad=False)
         self.dt_bias.weight_loader = lambda p, w, *a: default_weight_loader(p, w)
-        self.norm = RMSNormGated(self.head_v_dim, eps=self.eps)
+        self.norm = RMSNormGated(self.head_v_dim, eps=self.eps, activation=self.gate_activation)
         # fp32 copies for the fused kernel, made on first use (after loading)
         self._A_log_f32: Optional[torch.Tensor] = None
         self._dt_bias_f32: Optional[torch.Tensor] = None
@@ -194,7 +198,7 @@ class GatedDeltaNet(nn.Module):
             raise RuntimeError("hybrid model requires the mamba state pool on the forward batch")
         conv_all = pool.conv_states[self.linear_layer_idx]
         rec_all = pool.recurrent_states[self.linear_layer_idx]
-        if pool.fused:
+        if pool.fused and self.gate_activation in ("silu", "sigmoid"):
             out = self._forward_fused(proj, forward_batch, pool, conv_all, rec_all)
         else:
             out = self._forward_eager(proj, forward_batch, conv_all, rec_all, n)
@@ -222,7 +226,8 @@ class GatedDeltaNet(nn.Module):
                 forward_batch.gdn_proj_stash[self.linear_layer_idx] = proj
         return cuda_ops.gdn_fused_forward(
             proj, self.conv_weight_2d(), self._A_log_f32, self._dt_bias_f32, self.norm.weight.data, self.eps,
-            starts, lens, slots, fresh, conv_all, conv_all, rec_all, rec_all, conv_snap, rec_snap, self.num_k_heads)
+            starts, lens, slots, fresh, conv_all, conv_all, rec_all, rec_all, conv_snap, rec_snap, self.num_k_heads,
+            gate_mode=1 if self.gate_activation == "sigmoid" else 0)
 
     def conv_weight_2d(self) -> torch.Tensor:
         return self.conv1d.weight.data.view(self.conv_dim, self.conv_kernel_size)
@@ -230,7 +235,7 @@ class GatedDeltaNet(nn.Module):
     # ---- speculative rollback (see speculative/base_worker.py) ---------------------------
 
     def replay_supported(self, pool) -> bool:
-        return pool.fused
+        return pool.fused and self.gate_activation == "silu"
 
     def replay_table_row(self, proj: torch.Tensor, pool) -> List[int]:
         """Pointer row for `cuda_ops.gdn_fused_replay` (GDN_REPLAY_COLUMNS order):
